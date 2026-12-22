@@ -1,0 +1,65 @@
+{
+ "name": "Sketchpad",
+ "short_name": "Sketchpad",
+ "description": "Write and draw on an endless page",
+ "id": "./",
+ "start_url": "./?source=pwa",
+ "scope": "./",
+ "display": "standalone",
+ "background_color": "#FEFAE0",
+ "theme_color": "#FEFAE0",
+ "icons": [
+  {
+   "src": "favicon.svg",
+   "sizes": "any",
+   "type": "image/svg+xml"
+  },
+  {
+   "src": "icon-192.png",
+   "sizes": "192x192",
+   "type": "image/png"
+  },
+  {
+   "src": "icon-512.png",
+   "sizes": "512x512",
+   "type": "image/png"
+  },
+  {
+   "src": "icon-maskable-512.png",
+   "sizes": "512x512",
+   "type": "image/png",
+   "purpose": "maskable"
+  }
+ ],
+ "lang": "en",
+ "categories": [
+  "productivity",
+  "graphics",
+  "utilities"
+ ],
+ "orientation": "any",
+ "display_override": [
+  "standalone"
+ ],
+ "prefer_related_applications": false,
+ "launch_handler": {
+  "client_mode": "focus-existing"
+ },
+ "dir": "ltr",
+ "screenshots": [
+  {
+   "src": "screenshot-wide.png",
+   "sizes": "1280x720",
+   "type": "image/png",
+   "form_factor": "wide",
+   "label": "Sketching on a map"
+  },
+  {
+   "src": "screenshot-narrow.png",
+   "sizes": "540x960",
+   "type": "image/png",
+   "form_factor": "narrow",
+   "label": "Sketchpad on a phone"
+  }
+ ]
+}
