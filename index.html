@@ -550,9 +550,12 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       default: return [stroke(line(P), w)];                 // ballpoint (preview), fineliner, marker
     }
   }
+  const shapes = new WeakMap();                             // finished pen paths, so they are built once and not on every redraw
   function drawBrush(c, s, p) {
-    for (const g of brushShape(s)) {
-      const path = new Path2D(g.d);
+    let k = shapes.get(s.p);
+    if (!k || k.n !== s.p.length || k.br !== s.br || k.sh !== s.sh) shapes.set(s.p, k = { n: s.p.length, br: s.br, sh: s.sh, list: brushShape(s).map(g => ({ ...g, path: new Path2D(g.d) })) });
+    for (const g of k.list) {
+      const path = g.path;
       c.save(); style(c, s, p); if (g.c) c.strokeStyle = g.c; c.globalAlpha *= g.a || 1; c.lineCap = g.cap; if (g.dash) c.setLineDash(g.dash);
       if (g.fill) c.fill(path); if (g.w) { c.lineWidth = g.w; c.stroke(path); } c.restore();
     }
@@ -608,20 +611,98 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
   const pics = new Map();
   function pic(src) {
     let im = pics.get(src);
-    if (!im) { im = new Image(); im.onload = () => { rev++; redraw(); pages.forEach(q => q !== pages[pi] && thumb(q)); }; im.src = src; pics.set(src, im); }
+    if (!im) { im = new Image(); im.onload = () => { rev++; sched(); pages.forEach(q => { if (q !== pages[pi] && q.s.some(t => t.img === src)) thumb(q); }); }; im.src = src; pics.set(src, im); }
     return im;
   }
+  const lines = new WeakMap();
   function solid(c, s, p) {
     if (s.map) return drawMap(c, s, p);
     if (s.img) { const im = pic(s.img); if (im.complete && im.naturalWidth) { const k = s.cr || [0, 0, 1, 1], nw = im.naturalWidth, nh = im.naturalHeight; c.drawImage(im, k[0] * nw, k[1] * nh, (k[2] - k[0]) * nw, (k[3] - k[1]) * nh, s.p[0][0], s.p[0][1], s.p[2][0] - s.p[0][0], s.p[2][1] - s.p[0][1]); } return; }
     if (s.tx) return txt(c, s, p);
     if (s.br) return drawBrush(c, s, p);
     if (s.p.length === 1) return dot(c, s, p);
+    if (s !== cur) {
+      let e = lines.get(s.p);
+      if (!e || e.n !== s.p.length) {
+        const P = s.p, w = P[0][2]; let path = null;
+        if (P.every(q => q[2] === w)) {
+          path = new Path2D(); path.moveTo(P[0][0], P[0][1]);
+          for (let i = 1; i < P.length; i++) { const m = mid(P[i - 1], P[i]); path.quadraticCurveTo(P[i - 1][0], P[i - 1][1], m[0], m[1]); }
+          path.lineTo(P[P.length - 1][0], P[P.length - 1][1]);
+        }
+        lines.set(s.p, e = { n: P.length, w, path });
+      }
+      if (e.path) { style(c, s, p); c.lineWidth = e.w; c.stroke(e.path); return; }
+    }
     for (let i = 1; i < s.p.length; i++) piece(c, s, p, i);
     tail(c, s, p);
   }
 
+  // skip whatever is off the canvas
+  const exts = new WeakMap();
+  function ext(s) {                                          // bounds of an item including its line width, in page units
+    let e = exts.get(s.p);
+    if (!e || e.n !== s.p.length || e.tx !== s.tx) {
+      let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9, w = 0;
+      for (const q of s.p) { if (q[0] < x0) x0 = q[0]; if (q[1] < y0) y0 = q[1]; if (q[0] > x1) x1 = q[0]; if (q[1] > y1) y1 = q[1]; if (q[2] > w) w = q[2]; }
+      const m = s.tx ? s.tx.z : s.map ? 20 + (x1 - x0) * 0.1 : w + 12;
+      exts.set(s.p, e = { n: s.p.length, tx: s.tx, x0: x0 - m, y0: y0 - m, x1: x1 + m, y1: y1 + m });
+    }
+    return e;
+  }
+  function paintAll(c, list, p, area) {
+    if (!area) { const m = c.getTransform(); area = [-m.e / m.a, -m.f / m.d, (c.canvas.width - m.e) / m.a, (c.canvas.height - m.f) / m.d]; }
+    for (const s of list) { const e = ext(s); if (e.x1 >= area[0] && e.y1 >= area[1] && e.x0 <= area[2] && e.y0 <= area[3]) full(c, s, p); }
+  }
+  const spare = () => document.createElement('canvas');
+  function fit(c) { if (c.width !== cv.width || c.height !== cv.height) { c.width = cv.width; c.height = cv.height; return true; } return false; }
+  function blank(c) { const x = c.getContext('2d'); x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, c.width, c.height); T(x, dpr, view); return x; }
+
+  // cvOf: the page whose picture is on the main canvas
+  let cvOf = null, cvView = null, snapC = null, settleT = 0, lastMs = 0, layers = null;
+  // while panning or zooming a busy page, slide and stretch a picture of it; redraw sharply once the movement stops
+  function moveDraw() {
+    const heavy = lastMs > 8 || strokes.length > 150;
+    if (!heavy || cur || er || ghost) return redraw();
+    if (!settleT) {
+      if (cvOf !== pages[pi] || !cvView) return redraw();
+      if (!snapC) snapC = spare(); fit(snapC);
+      const x = snapC.getContext('2d'); x.clearRect(0, 0, snapC.width, snapC.height); x.drawImage(cv, 0, 0);
+      snapC.from = cvView;
+    }
+    clearTimeout(settleT); settleT = setTimeout(redraw, 140);
+    const f = snapC.from, k = view.s / f.s;
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+    ctx.setTransform(k, 0, 0, k, (view.tx - f.tx * k) * dpr, (view.ty - f.ty * k) * dpr); ctx.drawImage(snapC, 0, 0);
+    hint.classList.toggle('off', seen()); updateSel(); awayCheck();
+  }
+  let moveRaf = 0;
+  const schedMove = () => { if (!moveRaf) moveRaf = requestAnimationFrame(() => { moveRaf = 0; moveDraw(); }); };
+  // while dragging items, everything else is drawn once into a layer below and a layer above them
+  function drawDrag(list, p) {
+    const set = new Set(list), key = [pi, view.s, view.tx, view.ty, cv.width, cv.height, strokes.length].join();
+    if (!layers || layers.key !== key || layers.first !== list[0]) {
+      const at = strokes.findIndex(s => set.has(s)), lo = spare(), hi = spare(); fit(lo); fit(hi);
+      paintAll(blank(lo), strokes.slice(0, at), p); paintAll(blank(hi), strokes.slice(at).filter(s => !set.has(s)), p);
+      layers = { key, first: list[0], lo, hi };
+    }
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(layers.lo, 0, 0); T(ctx, dpr, view); paintAll(ctx, list, p);
+    ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalCompositeOperation = 'source-over'; ctx.drawImage(layers.hi, 0, 0);
+  }
+
+  function repaint(list) {
+    const v = cvView;
+    if (!list.length || cvOf !== pages[pi] || settleT || raf || ghost || !v || v.s !== view.s || v.tx !== view.tx || v.ty !== view.ty) return redraw();
+    const r = [1e9, 1e9, -1e9, -1e9];
+    for (const q of list) { const e = ext(q); r[0] = Math.min(r[0], e.x0); r[1] = Math.min(r[1], e.y0); r[2] = Math.max(r[2], e.x1); r[3] = Math.max(r[3], e.y1); }
+    const k = dpr * view.s, x = Math.floor(r[0] * k + view.tx * dpr), y = Math.floor(r[1] * k + view.ty * dpr), w = Math.ceil(r[2] * k + view.tx * dpr) - x, h = Math.ceil(r[3] * k + view.ty * dpr) - y;
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip(); ctx.clearRect(x, y, w, h); T(ctx, dpr, view); paintAll(ctx, strokes, pal(), r); ctx.restore();
+    hint.classList.toggle('off', seen()); updateSel(); awayCheck();
+  }
+  const touched = a => a.a === 'add' ? [a.s] : a.a === 'del' ? a.it.map(q => q[1]) : [];
+
   function redraw() {
+    clearTimeout(settleT); settleT = 0; const began = performance.now();
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
     T(ctx, dpr, view);
     const p = pal(), hs = er && er.hit.size ? er.hit : null, now = performance.now();
@@ -629,15 +710,23 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     if (gb) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(gb, 0, 0); }
     else if (er && hs) {
       if (er.bn !== hs.size) {
-        const bc = er.base || (er.base = document.createElement('canvas'));
-        if (bc.width !== cv.width || bc.height !== cv.height) { bc.width = cv.width; bc.height = cv.height; }
-        const b = bc.getContext('2d'); b.setTransform(1, 0, 0, 1, 0, 0); b.clearRect(0, 0, bc.width, bc.height); T(b, dpr, view);
-        strokes.forEach(s => { if (!hs.has(s)) full(b, s, p); });
-        er.bn = hs.size;
+        const bc = er.base || (er.base = spare()), fresh = fit(bc) || !er.done, rest = strokes.filter(q => !hs.has(q));
+        if (fresh) paintAll(blank(bc), rest, p);
+        else {                                               // only the patch around what was just hit
+          const r = [1e9, 1e9, -1e9, -1e9];
+          hs.forEach(q => { if (er.done.has(q)) return; const e = ext(q); r[0] = Math.min(r[0], e.x0); r[1] = Math.min(r[1], e.y0); r[2] = Math.max(r[2], e.x1); r[3] = Math.max(r[3], e.y1); });
+          const x = bc.getContext('2d'); T(x, dpr, view); x.save(); x.beginPath(); x.rect(r[0], r[1], r[2] - r[0], r[3] - r[1]); x.clip(); x.clearRect(r[0], r[1], r[2] - r[0], r[3] - r[1]); paintAll(x, rest, p, r); x.restore();
+        }
+        er.done = new Set(hs); er.bn = hs.size;
       }
       ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(er.base, 0, 0);
-    } else strokes.forEach(s => full(ctx, s, p));
-    if (cur) full(ctx, cur, p);
+    } else {
+      const drag = pm && pm.ch ? [pm.s] : hdrag && hdrag.ch ? [hdrag.s] : md && md.moved && md.base ? md.base.map(q => q[0]) : null;
+      if (drag && drag.length && !strokes.some(s => s.k === 'erase')) drawDrag(drag, p);
+      else { layers = null; T(ctx, dpr, view); paintAll(ctx, strokes, p); }
+    }
+    if (cur) { T(ctx, dpr, view); full(ctx, cur, p); }
+    cvOf = pages[pi]; cvView = { s: view.s, tx: view.tx, ty: view.ty }; lastMs = performance.now() - began;
     const paint = (list, al) => {
       if (tmp.width !== cv.width || tmp.height !== cv.height) { tmp.width = cv.width; tmp.height = cv.height; }
       const t = tmp.getContext('2d'); t.setTransform(1, 0, 0, 1, 0, 0); t.clearRect(0, 0, tmp.width, tmp.height); T(t, dpr, view); list.forEach(s => full(t, s, p));
@@ -693,7 +782,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       if (view !== v) return;
       const k = Math.min(1, (now - t0) / D), e = 1 - Math.pow(1 - k, 3);
       v.s = from.s + (to.s - from.s) * e; v.tx = from.tx + (to.tx - from.tx) * e; v.ty = from.ty + (to.ty - from.ty) * e;
-      redraw();
+      moveDraw();
       if (k < 1) goRaf = requestAnimationFrame(tick); else persist();
     };
     goRaf = requestAnimationFrame(tick);
@@ -704,14 +793,18 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
   function mk(s, v) {
     const el = document.createElement('div'); el.className = 'card';
     const c = document.createElement('canvas'); el.appendChild(c); stack.appendChild(el);
-    return { s: s || [], v: v || { s: 1, tx: 0, ty: 0 }, c, el, r: [], h: [] };
+    return { s: s || [], v: v || { s: 1, tx: 0, ty: 0 }, c, el, r: [], h: [], stale: true, dirty: true, id: '' };
   }
   function thumb(pg) {
-    if (!W || !tw) return;
+    pg.stale = true;
+    if (!W || !tw || Math.abs(pages.indexOf(pg) - pk) > 2) return;          // hidden in the stack: draw it when it shows
+    if (pg.cold) { warm(pg).catch(() => {}); return; }
+    pg.stale = false;
     const c = pg.c; c.width = Math.round(tw * 2); c.height = Math.round(th * 2);
     const x = c.getContext('2d'), f = c.width / W, p = pal();
+    if (pg === pages[pi] && pg === cvOf && !cur && !er && !ghost && !raf && !moveRaf && !settleT && !mapRaf && !editing) { x.imageSmoothingQuality = 'high'; x.drawImage(cv, 0, 0, c.width, c.height); return; }
     x.setTransform(f * pg.v.s, 0, 0, f * pg.v.s, f * pg.v.tx, f * pg.v.ty);
-    pg.s.forEach(s => full(x, s, p));
+    paintAll(x, pg.s, p);
   }
   function layout() {
     pk = Math.max(0, Math.min(pk, pages.length - 1));
@@ -723,18 +816,116 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       st.zIndex = 50 - a;
       st.opacity = a > 2 ? 0 : [1, 0.85, 0.55][a];
       st.transform = 'translateY(' + (d > 0 ? th * (1 - sc) + off : -off) + 'px) scale(' + sc + ')';
+      if (a <= 2 && p.stale) thumb(p);
     });
   }
   let db = null, ready = false;
   const pack = () => JSON.stringify({ i: pi, p: pages.map(p => ({ s: p.s, v: p.v })) });
   const idb = (mode, run) => new Promise((res, rej) => { const t = db.transaction('kv', mode), r = run(t.objectStore('kv')); t.oncomplete = () => res(r.result); t.onerror = t.onabort = () => rej(t.error); });
-  async function store(s) { if (db) await idb('readwrite', o => o.put(s, STORE)); else localStorage.setItem(STORE, s); }
+  const INDEX = STORE + ':index', PAGE = STORE + ':page:', PIC = STORE + ':img:';
+  const picIds = new Map(), picSaved = new Set();           // picture data -> id, and ids already written
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+  function toBlob(url) {
+    const [head, body] = url.split(','), bin = atob(body), u = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+    return new Blob([u], { type: head.slice(5, head.indexOf(';')) });
+  }
+  async function store() {                                  // writes only changed pages and new pictures
+    if (!db) { localStorage.setItem(STORE, pack()); return; }
+    const changed = [], fresh = [];
+    try {
+      await idb('readwrite', o => {
+        pages.forEach(pg => {
+          if (pg.cold || (pg.id && !pg.dirty)) return;
+          if (!pg.id) pg.id = uid();
+          const list = pg.s.map(q => {
+            if (!q.img) return q;
+            let id = picIds.get(q.img); if (!id) picIds.set(q.img, id = uid());
+            if (!picSaved.has(id) && !fresh.includes(id)) { o.put(toBlob(q.img), PIC + id); fresh.push(id); }
+            return { ...q, img: undefined, ref: id };
+          });
+          o.put(JSON.stringify({ s: list, v: pg.v }), PAGE + pg.id); pg.dirty = false; changed.push(pg);
+        });
+        return o.put({ i: pi, p: pages.map(pg => pg.id) }, INDEX);
+      });
+      fresh.forEach(id => picSaved.add(id));
+    } catch (e) { changed.forEach(pg => { pg.dirty = true; }); throw e; }
+  }
+  async function readPage(id) {
+    const raw = await idb('readonly', o => o.get(PAGE + id)); if (!raw) return null;
+    const d = JSON.parse(raw);
+    await Promise.all(d.s.filter(q => q.ref).map(async q => {
+      let src = await idb('readonly', o => o.get(PIC + q.ref));
+      if (src instanceof Blob) src = await new Promise((ok, no) => { const f = new FileReader(); f.onload = () => ok(f.result); f.onerror = () => no(f.error); f.readAsDataURL(src); });
+      if (src) { picIds.set(src, q.ref); picSaved.add(q.ref); q.img = src; delete q.ref; }
+    }));
+    return { s: d.s.filter(q => !q.ref), v: d.v };
+  }
+  async function load() {                                   // reads only the pages near the open one
+    const index = await idb('readonly', o => o.get(INDEX)); if (!index) return null;
+    const list = [];
+    for (let k = 0; k < index.p.length; k++) {
+      const id = index.p[k], d = Math.abs(k - index.i) <= 2 ? await readPage(id) : null;
+      list.push(d ? { id, ...d } : { id, cold: true });
+    }
+    return { i: index.i, p: list };
+  }
+  const loading = new Map();
+  function warm(pg) {                                       // fetch a page's content the first time it is needed
+    if (!pg.cold) return Promise.resolve();
+    let w = loading.get(pg);
+    if (!w) {
+      loading.set(pg, w = readPage(pg.id).then(d => {
+        if (d) { pg.s.splice(0, 0, ...d.s); Object.assign(pg.v, d.v); }   // same arrays, so anything holding them stays valid
+        pg.cold = false; loading.delete(pg); rev++; thumb(pg); if (pg === pages[pi]) redraw();
+      }, e => { loading.delete(pg); toast('That page couldn’t be loaded'); throw e; }));
+    }
+    return w;
+  }
+  function tidy(ids) {                                     // drop deleted pages and unused pictures, only when this is the sole open tab
+    if (!navigator.locks) return;
+    navigator.locks.request('sketchpad', { ifAvailable: true }, async lock => {
+      if (!lock) return;
+      const keys = await idb('readonly', o => o.getAllKeys()), keep = new Set();
+      for (const id of ids) {                               // every page's pictures count, loaded or not
+        keep.add(PAGE + id); const raw = await idb('readonly', o => o.get(PAGE + id));
+        if (raw) JSON.parse(raw).s.forEach(q => { if (q.ref) keep.add(PIC + q.ref); });
+      }
+      const dead = keys.filter(k => (String(k).startsWith(PAGE) || String(k).startsWith(PIC)) && !keep.has(k));
+      if (dead.length) await idb('readwrite', o => { dead.forEach(k => o.delete(k)); return o.count(); });
+    }).catch(() => {}).then(() => navigator.locks.request('sketchpad', { mode: 'shared' }, () => new Promise(() => {})));
+  }
   function flush() {
     clearTimeout(saveT); saveT = 0; if (!ready) return;
-    store(pack()).then(() => { full_ = false; }, () => { if (!full_) { full_ = true; toast('Storage is full. Export your work to keep it'); } });
+    store().then(() => { full_ = false; roomCheck(); release(); }, () => { if (!full_) { full_ = true; toast('Storage is full. Export your work to keep it'); } });
+  }
+  let warned = false;
+  function roomCheck() {                                    // say so before storage runs out, once per visit
+    if (warned || !navigator.storage || !navigator.storage.estimate) return;
+    navigator.storage.estimate().then(e => { if (!warned && e.quota && e.usage / e.quota > 0.8) { warned = true; toast('Storage is almost full. Back up your pages now'); } }).catch(() => {});
+  }
+  const BACKED = 'sketchpad:backedUp', WEEKS2 = 14 * 864e5;
+  function backupNudge() {                                  // a gentle reminder after two weeks without a backup
+    try {
+      const last = +localStorage.getItem(BACKED);
+      if (!last) localStorage.setItem(BACKED, Date.now());
+      else if (Date.now() - last > WEEKS2 && (pages.length > 1 || strokes.length)) toast('No backup lately. Download menu, then Back up all pages');
+    } catch (e) {}
+  }
+  let holding = 0;                                          // a backup needs every page at once
+  function release() {
+    if (!db || holding) return;
+    const gone = new Set();
+    pages.forEach((pg, k) => {
+      if (pg.cold || pg.dirty || !pg.id || pg.h.length || pg.r.length || Math.abs(k - pi) <= 2 || Math.abs(k - pk) <= 2) return;
+      pg.s.forEach(q => q.img && gone.add(q.img)); pg.s = []; pg.cold = true;
+    });
+    if (!gone.size) return;
+    pages.forEach(pg => pg.s.forEach(q => q.img && gone.delete(q.img)));
+    gone.forEach(src => { pics.delete(src); picIds.delete(src); });
   }
   function persist() {
-    clearTimeout(saveT);
+    clearTimeout(saveT); if (pages[pi]) { pages[pi].dirty = true; const h = pages[pi].h; if (h.length > 100) h.splice(0, h.length - 100); }
     saveT = setTimeout(() => { if (pages.length > 1) thumb(pages[pi]); flush(); }, 400);
   }
   addEventListener('pagehide', () => { if (crop) cancelCrop(); if (saveT) flush(); });
@@ -743,12 +934,15 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     document.body.inert = true;
     try {
       db = await new Promise((res, rej) => { const r = indexedDB.open('sketchpad', 1); r.onupgradeneeded = () => r.result.createObjectStore('kv'); r.onsuccess = () => res(r.result); r.onerror = r.onblocked = () => rej(r.error); });
-      const raw = await idb('readonly', o => o.get(STORE));
-      if (raw) {
-        const d = JSON.parse(raw); pages.forEach(p => p.el.remove()); pages = d.p.map(q => mk(q.s, q.v));
+      let d = await load(); const split = !!d;
+      if (!d) { const raw = await idb('readonly', o => o.get(STORE)); if (raw) d = JSON.parse(raw); }   // the old single record, left in place as a backup
+      if (d && d.p.length) {
+        pages.forEach(p => p.el.remove()); pages = d.p.map(q => Object.assign(mk(q.s, q.v), split ? { id: q.id, dirty: false, cold: !!q.cold } : {}));
         pi = pk = Math.max(0, Math.min(d.i | 0, pages.length - 1)); strokes = pages[pi].s; view = pages[pi].v; rev++;
-        pages.forEach(p => thumb(p)); layout(); redraw();
-      } else { await store(pack()); localStorage.removeItem(STORE); localStorage.removeItem(OLD); }
+        redraw(); pages.forEach(p => thumb(p)); layout();
+      }
+      if (!split) { await store(); localStorage.removeItem(STORE); localStorage.removeItem(OLD); }
+      tidy(pages.map(p => p.id)); backupNudge(); roomCheck();
     } catch (e) { db = null; }
     ready = true; document.body.inert = false;
   }
@@ -757,11 +951,11 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     dpr = Math.min(window.devicePixelRatio || 1, 3);
     W = cv.clientWidth; H = cv.clientHeight; if (!W || !H) return;
     cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
-    tr.width = cv.width; tr.height = cv.height;
+    tr.width = cv.width; tr.height = cv.height; cvOf = null;
     tw = Math.round(W * THUMB / Math.max(W, H)); th = Math.round(H * THUMB / Math.max(W, H));
     stack.style.width = tw + 'px'; stack.style.height = th + 'px';
-    pages.forEach(p => thumb(p));
-    layout(); redraw();
+    redraw(); pages.forEach(p => thumb(p));
+    layout();
   }
 
   try {
@@ -778,20 +972,21 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
 
   function open(pg) {
     if (pg === pages[pi]) return;
+    if (pg.cold) return void warm(pg).then(() => { if (pages.includes(pg)) open(pg); });
     const old = pages[pi]; thumb(old);
     pi = pages.indexOf(pg); strokes = pg.s; view = pg.v;
     pk = pi; layout(); redraw(); persist();
     cv.animate([{ opacity: 0, transform: 'scale(.985)' }, { opacity: 1, transform: 'none' }], { duration: 240, easing: 'ease-out' });
   }
   function newPage() {
-    if (cur) { cur = null; pid = null; body.classList.remove('drawing'); }
+    if (cur) { cur = null; pid = null; body.classList.remove('drawing'); redraw(); }
     const old = pages[pi]; thumb(old);
-    const url = cv.toDataURL();
+    const shot = spare(); fit(shot); shot.getContext('2d').drawImage(cv, 0, 0); shot.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;border-radius:inherit';
     const pg = mk(); pages.push(pg); pi = pages.length - 1; strokes = pg.s; view = pg.v;
     pk = pages.length - 2; old.el.style.visibility = 'hidden';
     layout(); redraw(); persist();
     const sn = document.createElement('div'); sn.className = 'snap';
-    sn.style.width = W + 'px'; sn.style.height = H + 'px'; sn.style.backgroundImage = 'url(' + url + ')';
+    sn.style.width = W + 'px'; sn.style.height = H + 'px'; sn.appendChild(shot);
     if (ddEl.classList.contains('on')) { const c = ddEl.cloneNode(); c.removeAttribute('id'); sn.appendChild(c); }
     body.appendChild(sn);
     const r = sr();
@@ -819,6 +1014,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
   function closeMenu() { menu.classList.remove('open'); menu.inert = true; if (!fm.classList.contains('open')) stack.classList.remove('mo'); }
   function dup(src) {
     const k = pages.indexOf(src); if (k < 0) return;
+    if (src.cold) return void warm(src).then(() => dup(src));
     const c = mk(JSON.parse(JSON.stringify(src.s)), { s: src.v.s, tx: src.v.tx, ty: src.v.ty });
     pages.splice(k + 1, 0, c); if (k + 1 <= pi) pi++;
     pk = k + 1; thumb(c); layout(); persist();
@@ -829,7 +1025,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     el.classList.add('del'); el.style.zIndex = 99;
     el.style.transition = 'transform .38s cubic-bezier(.3,.8,.2,1), opacity .3s .1s';
     el.style.opacity = 0; el.style.transform = 'translateY(-30px) scale(1.05)';
-    if (wasCur) { pi = Math.min(k, pages.length - 1); strokes = pages[pi].s; view = pages[pi].v; } else if (k < pi) pi--;
+    if (wasCur) { pi = Math.min(k, pages.length - 1); strokes = pages[pi].s; view = pages[pi].v; warm(pages[pi]).catch(() => {}); } else if (k < pi) pi--;
     pk = Math.min(k, pages.length - 1); layout();
     // heavy work (redrawing the canvas, saving) waits until the animation is under way, so it can't stutter it
     setTimeout(() => {
@@ -882,7 +1078,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
   const cen = a => [a.reduce((t, p) => t + p.x, 0) / a.length, a.reduce((t, p) => t + p.y, 0) / a.length];
   function zoomAt(x, y, f) {
     const s = clamp(view.s * f), wx = (x - view.tx) / view.s, wy = (y - view.ty) / view.s;
-    view.s = s; view.tx = x - wx * s; view.ty = y - wy * s; sched(); persist();
+    view.s = s; view.tx = x - wx * s; view.ty = y - wy * s; schedMove(); persist();
   }
   cv.addEventListener('pointerdown', e => {
     if (e.pointerType === 'mouse' && e.button !== 0) { if (e.button === 2) rightAt(e); return; }
@@ -891,6 +1087,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     e.preventDefault(); try { cv.setPointerCapture(e.pointerId); } catch (_) {}
     if (goRaf) { cancelAnimationFrame(goRaf); goRaf = 0; persist(); }
     if (tx) commitText();
+    if (settleT) redraw();
     if (hdrag) return;
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (swallow === e.pointerId) { swallow = null; return; }
@@ -955,7 +1152,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       const a = [...ptrs.values()], c = cen(a);
       if (g.t === 'pinch' && a.length === 2) {
         const s = clamp(g.s * Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) / g.d);
-        view.s = s; view.tx = c[0] - g.wx * s; view.ty = c[1] - g.wy * s; sched();
+        view.s = s; view.tx = c[0] - g.wx * s; view.ty = c[1] - g.wy * s; schedMove();
       } else if (g.t === 'swipe' && !g.done && a.length >= 4 && Math.hypot(c[0] - g.x, c[1] - g.y) > 70) { g.done = true; newPage(); }
       return;
     }
@@ -968,7 +1165,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       if (o.tx) o.tx = { ...b.tx, x: r(b.tx.x + dx), y: r(b.tx.y + dy) };
       bb.delete(o); rev++; pm.ch = true; sched(); return;
     }
-    if (pan && e.pointerId === pid) { view.tx = pan.tx + e.clientX - pan.x; view.ty = pan.ty + e.clientY - pan.y; sched(); return; }
+    if (pan && e.pointerId === pid) { view.tx = pan.tx + e.clientX - pan.x; view.ty = pan.ty + e.clientY - pan.y; schedMove(); return; }
     if (shp && e.pointerId === pid) {
       const q = pt(e, cur.k, e.clientX, e.clientY, true); shp.b = [q[0], q[1]]; shp.sh = e.shiftKey; cur.p = genShape(shp); sched(); return;
     }
@@ -991,12 +1188,12 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       if (Math.hypot(z[0] - l[0], z[1] - l[1]) * view.s < 0.8) continue;
       cur.p.push(z); if (!cur.br) piece(ctx, cur, p, cur.p.length - 1);
     }
-    if (cur.br) live();
+    if (cur.br && !liveRaf) liveRaf = requestAnimationFrame(() => { liveRaf = 0; if (cur) live(); });
     if (!snapAt || Math.hypot(e.clientX - snapAt[0], e.clientY - snapAt[1]) > 5) {
       snapAt = [e.clientX, e.clientY]; clearTimeout(snapT); const c = cur; snapT = setTimeout(() => perfect(c), 550);
     }
   });
-  let under = null, snapT = 0, snapAt = null;
+  let under = null, snapT = 0, snapAt = null, liveRaf = 0;
   // pause at the end of a rough line, circle, triangle or box and it comes out clean
   function perfect(c) {
     if (cur !== c || c.p.length < 6) return;
@@ -1066,7 +1263,9 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
       if (sm) smoothDone(cur, view.s); else if (!wasShape && !cur.br && !fixed) { T(ctx, dpr, view); tail(ctx, cur, pal()); }
       bb.delete(cur); strokes.push(cur); lastDot = cur.p.length <= 3 ? { s: cur, t: performance.now() } : null; const P = pages[pi]; P.h.push({ a: 'add', s: cur }); P.r.length = 0; cur = null; pid = null; body.classList.remove('drawing'); rev++;
       if (wasShape) { redraw(); select(s0); setTool('pen'); }
-      if (sm) commitLayer(s0, hit); else if (s0.br || fixed) redraw();
+      if (sm) commitLayer(s0, hit);
+      else if (s0.br && !fixed && !wasShape && under && !ghost) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height); ctx.drawImage(under, 0, 0); T(ctx, dpr, view); full(ctx, s0, pal()); }
+      else if (s0.br || fixed) redraw();
       persist();
     } else if (e.pointerId === pid && tap) {
       const t = tap; tap = null; pid = null;
@@ -1395,7 +1594,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     if (c.width !== cv.width || c.height !== cv.height) { c.width = cv.width; c.height = cv.height; ok = false; }
     const b = c.getContext('2d');
     if (ok) { T(b, dpr, view); full(b, st, p); }
-    else { b.setTransform(1, 0, 0, 1, 0, 0); b.clearRect(0, 0, c.width, c.height); T(b, dpr, view); strokes.forEach(q => full(b, q, p)); }
+    else { b.setTransform(1, 0, 0, 1, 0, 0); b.clearRect(0, 0, c.width, c.height); T(b, dpr, view); paintAll(b, strokes, p); }
     lay.rev = rev; lay.arr = strokes; lay.s = view.s; lay.tx = view.tx; lay.ty = view.ty; lay.d = dpr; lay.p = p;
     ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height); ctx.drawImage(c, 0, 0);
   }
@@ -1425,13 +1624,13 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     if (!a && strokes.length) a = { a: 'add', s: strokes[strokes.length - 1] };
     if (!a) return nudge($('undo'));
     if (a.a === 'add') strokes.pop(); else if (a.a === 'mod') restore(a.s, a.before); else if (a.a === 'batch') a.it.forEach(([s, b]) => restore(s, b)); else if (a.a === 'adds') strokes.splice(strokes.length - a.it.length); else if (a.a === 'order') strokes.splice(0, strokes.length, ...a.before); else a.it.forEach(([i, s]) => strokes.splice(i, 0, s));
-    rev++; P.r.push(a); redraw(); persist();
+    rev++; P.r.push(a); repaint(touched(a)); persist();
   }
   function redo() {
     if (cur || er) return; ghost = null; const P = pages[pi], a = P.r.pop();
     if (!a) return nudge($('redo'));
     if (a.a === 'add') strokes.push(a.s); else if (a.a === 'mod') restore(a.s, a.after); else if (a.a === 'batch') a.it.forEach(([s, , n]) => restore(s, n)); else if (a.a === 'adds') strokes.push(...a.it); else if (a.a === 'order') strokes.splice(0, strokes.length, ...a.after); else for (let k = a.it.length - 1; k >= 0; k--) strokes.splice(a.it[k][0], 1);
-    rev++; P.h.push(a); redraw(); persist();
+    rev++; P.h.push(a); repaint(touched(a)); persist();
   }
   $('undo').onclick = undo;
   $('redo').onclick = redo;
@@ -1670,6 +1869,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
   let dl = null;
   try { window.claude && window.claude.use && window.claude.use('downloads').then(d => { dl = d; }).catch(() => {}); } catch (e) {}
   const exportPage = async (pg, mode, fmt = 'png') => {
+    await warm(pg);
     const strokes = pg.s;
     const vis = strokes.filter(s => s.k !== 'erase');
     if (!vis.length) { if (!mode) nudge($('save')); toast('Write or draw something first'); return; }
@@ -1829,14 +2029,17 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     add(isStandalone() || !!bip || isIOS, isStandalone() ? 'Running as an installed app' : bip ? 'Ready to install' : isIOS ? 'On iPhone, use Share, then Add to Home Screen' : 'The browser hasn’t offered it yet. It may already be installed or recently dismissed. Try its menu, then Install Sketchpad');
     out.innerHTML = ''; rows.forEach(t => { const d = document.createElement('div'); d.textContent = t; out.append(d); });
   }
-  function extra(x) {
+  async function extra(x) {
     if (x === 'restore') {
       const f = document.createElement('input'); f.type = 'file'; f.accept = '.json,application/json';
       f.onchange = () => { if (f.files[0]) readBackup(f.files[0]); }; f.click(); return;
     }
     const prefs = {}; PREFS.forEach(k => { try { const v = localStorage.getItem('sketchpad:' + k); if (v !== null) prefs[k] = v; } catch (e) {} });
+    holding++; try { for (const p of pages.slice()) await warm(p); } catch (e) { holding--; return toast('Backup stopped: a page couldn’t be read'); }
     const data = { app: 'sketchpad', version: 1, saved: new Date().toISOString(), current: pi, pages: pages.map(p => ({ s: p.s, v: p.v })), prefs };
+    holding--;
     finish(new Blob([JSON.stringify(data)], { type: 'application/json' }), 'json');
+    try { localStorage.setItem(BACKED, Date.now()); } catch (e) {}
   }
   // only known fields with sane values get through, so a damaged or edited file can't break the page
   function clean(s) {
@@ -1884,7 +2087,7 @@ body.multi #toast,body.cropping #toast{bottom:calc(env(safe-area-inset-bottom,0p
     if (replace) {                                           // settings come back too, then the page reloads to apply them
       try {
         PREFS.forEach(k => { if (typeof prefs[k] === 'string') localStorage.setItem('sketchpad:' + k, prefs[k]); });
-        clearTimeout(saveT); saveT = 0; store(pack()).then(() => location.reload(), () => toast('Storage is full')); return;
+        clearTimeout(saveT); saveT = 0; store().then(() => location.reload(), () => toast('Storage is full')); return;
       } catch (e) {}
     }
     persist(); toast('Backup restored');
